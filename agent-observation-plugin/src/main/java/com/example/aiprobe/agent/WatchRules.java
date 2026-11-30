@@ -37,6 +37,7 @@ final class WatchRules {
 
     WatchRules() {
         String file = System.getProperty("ai.probe.watch.file");
+        boolean remote = Boolean.parseBoolean(System.getProperty("ai.probe.watch.remote", "true"));
         Rule initial;
         Path path;
         try {
@@ -56,6 +57,10 @@ final class WatchRules {
                         System.getProperty("ai.probe.watch.variable", ""), -1);
                 startup = point.valid() ? Map.of(point.id(), point) : Map.of();
                 active = startup;
+                if (remote) {
+
+                    startReload(null, true);
+                }
             } else {
                 startup = Map.of();
                 LOG.warn("Line watch startup rejected; rule file is missing: " + ex.getFile());
@@ -70,7 +75,14 @@ final class WatchRules {
         active = initial.active();
         LOG.info("Line watch rules loaded from " + path);
         logActive();
-        Thread reload = new Thread(() -> poll(path), "ai-probe-watch-reload");
+        startReload(path, remote);
+    }
+
+    private void startReload(Path path, boolean remote) {
+        if (remote) {
+            LOG.info("Line watch updates will be pushed by the SkyWalking gRPC backend");
+        }
+        Thread reload = new Thread(() -> poll(path, remote), "ai-probe-watch-reload");
         reload.setDaemon(true);
         reload.start();
     }
@@ -79,43 +91,57 @@ final class WatchRules {
         return candidate.equals(active.get(candidate.id()));
     }
 
-    private void poll(Path path) {
+    private void poll(Path path, boolean remote) {
         while (!Thread.currentThread().isInterrupted()) {
             try {
+                // 远端模式平时等待推送，只有断线后才重新连接。
                 Thread.sleep(1000);
+                if (remote) {
+                    RemoteWatchRules.subscribe(this::applySafely);
+                } else {
+                    applySafely(Files.readString(path));
+                }
             } catch (InterruptedException ex) {
                 Thread.currentThread().interrupt();
                 return;
-            }
-            try {
-                String content = Files.readString(path);
-                if (content.equals(lastContent) && lastError == null) {
-                    continue;
-                }
-                Rule rule = parse(content);
-                var changed = new TreeSet<>(startup.keySet());
-                changed.addAll(rule.candidates().keySet());
-                changed.removeIf(id -> Objects.equals(startup.get(id), rule.candidates().get(id)));
-                if (!changed.isEmpty() && !content.equals(lastContent)) {
-                    LOG.warn("Line watch candidate changes require restart: " + changed);
-                }
-                lastContent = content;
-                Map<String, Candidate> next = rule.active();
-                for (Candidate candidate : next.values()) {
-                    require(candidate.equals(startup.get(candidate.id())),
-                            "candidate is not installed; restart required: " + candidate.id());
-                }
-                lastError = null;
-                // 所有启用项均通过校验后，再一次性发布整个集合。
-                active = next;
-                logActive();
             } catch (IOException | RuntimeException ex) {
-                String reason = ex.toString();
-                if (!reason.equals(lastError)) {
-                    LOG.warn("Line watch reload rejected; keeping previous rule: " + reason);
-                    lastError = reason;
-                }
+                logRejected(ex);
             }
+        }
+    }
+
+    private void applySafely(String content) {
+        try {
+            if (content.equals(lastContent) && lastError == null) {
+                return;
+            }
+            Rule rule = parse(content);
+            var changed = new TreeSet<>(startup.keySet());
+            changed.addAll(rule.candidates().keySet());
+            changed.removeIf(id -> Objects.equals(startup.get(id), rule.candidates().get(id)));
+            if (!changed.isEmpty() && !content.equals(lastContent)) {
+                LOG.warn("Line watch candidate changes require restart: " + changed);
+            }
+            Map<String, Candidate> next = rule.active();
+            for (Candidate candidate : next.values()) {
+                require(candidate.equals(startup.get(candidate.id())),
+                        "candidate is not installed; restart required: " + candidate.id());
+            }
+            lastContent = content;
+            lastError = null;
+            // 所有启用项均通过校验后，再一次性发布整个集合。
+            active = next;
+            logActive();
+        } catch (RuntimeException ex) {
+            logRejected(ex);
+        }
+    }
+
+    private void logRejected(Exception ex) {
+        String reason = ex.toString();
+        if (!reason.equals(lastError)) {
+            LOG.warn("Line watch reload rejected; keeping previous rule: " + reason);
+            lastError = reason;
         }
     }
 

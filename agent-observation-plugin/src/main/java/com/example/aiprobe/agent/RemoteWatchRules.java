@@ -1,0 +1,73 @@
+package com.example.aiprobe.agent;
+
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
+import org.apache.skywalking.apm.agent.core.boot.ServiceManager;
+import org.apache.skywalking.apm.agent.core.conf.Config;
+import org.apache.skywalking.apm.agent.core.remote.GRPCChannelManager;
+import org.apache.skywalking.apm.dependencies.com.google.protobuf.StringValue;
+import org.apache.skywalking.apm.dependencies.com.google.protobuf.Struct;
+import org.apache.skywalking.apm.dependencies.com.google.protobuf.Value;
+import org.apache.skywalking.apm.dependencies.io.grpc.CallOptions;
+import org.apache.skywalking.apm.dependencies.io.grpc.MethodDescriptor;
+import org.apache.skywalking.apm.dependencies.io.grpc.Status;
+import org.apache.skywalking.apm.dependencies.io.grpc.protobuf.ProtoUtils;
+import org.apache.skywalking.apm.dependencies.io.grpc.stub.ClientCalls;
+import org.apache.skywalking.apm.dependencies.io.grpc.stub.StreamObserver;
+
+final class RemoteWatchRules {
+    private static final MethodDescriptor<Struct, StringValue> SUBSCRIBE =
+            MethodDescriptor.<Struct, StringValue>newBuilder()
+                    .setType(MethodDescriptor.MethodType.BIDI_STREAMING)
+                    .setFullMethodName(MethodDescriptor.generateFullMethodName("aiprobe.v1.WatchRulesService", "Subscribe"))
+                    .setRequestMarshaller(ProtoUtils.marshaller(Struct.getDefaultInstance()))
+                    .setResponseMarshaller(ProtoUtils.marshaller(StringValue.getDefaultInstance()))
+                    .build();
+
+    private RemoteWatchRules() {
+    }
+
+    static void subscribe(Consumer<String> apply) throws InterruptedException {
+        // 长连接复用 SkyWalking 已建立的 OAP 通道。重连时重新取当前通道。
+        var manager = ServiceManager.INSTANCE.findService(GRPCChannelManager.class);
+        var channel = manager == null ? null : manager.getChannel();
+        if (channel == null) {
+            throw Status.UNAVAILABLE.withDescription("SkyWalking gRPC channel is not ready").asRuntimeException();
+        }
+        var request = Struct.newBuilder()
+                .putFields("service_name", Value.newBuilder().setStringValue(Config.Agent.SERVICE_NAME).build())
+
+                .build();
+        var ended = new CountDownLatch(1);
+        var error = new AtomicReference<Throwable>();
+        var call = channel.newCall(SUBSCRIBE, CallOptions.DEFAULT);
+        try {
+            var outbound = ClientCalls.asyncBidiStreamingCall(call, new StreamObserver<>() {
+                @Override
+                public void onNext(StringValue content) {
+                    apply.accept(content.getValue());
+                }
+
+                @Override
+                public void onError(Throwable cause) {
+                    error.set(cause);
+                    ended.countDown();
+                }
+
+                @Override
+                public void onCompleted() {
+                    ended.countDown();
+                }
+            });
+            // 订阅时只发送服务名。保持上行打开，无需版本上报。
+            outbound.onNext(request);
+            ended.await();
+        } finally {
+            call.cancel("Watch rules subscription ended", null);
+        }
+        if (error.get() != null) {
+            throw Status.fromThrowable(error.get()).asRuntimeException();
+        }
+    }
+}

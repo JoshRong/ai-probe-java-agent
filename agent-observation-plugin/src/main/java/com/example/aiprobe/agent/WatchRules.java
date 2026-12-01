@@ -1,9 +1,11 @@
 package com.example.aiprobe.agent;
 
 import java.io.IOException;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -39,7 +41,7 @@ final class WatchRules {
         String file = System.getProperty("ai.probe.watch.file");
         boolean remote = Boolean.parseBoolean(System.getProperty("ai.probe.watch.remote", "true"));
         Rule initial;
-        Path path;
+        Path path = null;
         try {
             // 使用 SkyWalking 自己定位的安装目录，避免依赖业务 JVM 的工作目录。
             path = file == null
@@ -59,16 +61,22 @@ final class WatchRules {
                 active = startup;
                 if (remote) {
 
-                    startReload(null, true);
+                    startReload(path, true);
                 }
             } else {
                 startup = Map.of();
                 LOG.warn("Line watch startup rejected; rule file is missing: " + ex.getFile());
+                if (remote) {
+                    startReload(path, true);
+                }
             }
             return;
         } catch (IOException | AgentPackageNotFoundException | RuntimeException ex) {
             startup = Map.of();
             LOG.warn("Line watch startup rejected; no candidates installed until restart: " + ex.getMessage());
+            if (remote && path != null && path.isAbsolute()) {
+                startReload(path, true);
+            }
             return;
         }
         startup = initial.candidates();
@@ -87,6 +95,10 @@ final class WatchRules {
         reload.start();
     }
 
+    Map<String, Candidate> activeSnapshot() {
+        return active;
+    }
+
     boolean isActive(Candidate candidate) {
         return candidate.equals(active.get(candidate.id()));
     }
@@ -97,9 +109,9 @@ final class WatchRules {
                 // 远端模式平时等待推送，只有断线后才重新连接。
                 Thread.sleep(1000);
                 if (remote) {
-                    RemoteWatchRules.subscribe(this::applySafely);
+                    RemoteWatchRules.subscribe(content -> applySafely(content, path));
                 } else {
-                    applySafely(Files.readString(path));
+                    applySafely(Files.readString(path), null);
                 }
             } catch (InterruptedException ex) {
                 Thread.currentThread().interrupt();
@@ -110,12 +122,27 @@ final class WatchRules {
         }
     }
 
-    private void applySafely(String content) {
+    private void applySafely(String content, Path remoteFile) {
         try {
-            if (content.equals(lastContent) && lastError == null) {
+            if (content.equals(lastContent) && lastError == null && remoteFile == null) {
                 return;
             }
             Rule rule = parse(content);
+            if (remoteFile != null) {
+                // 必须先校验 JSON，再保存完整配置。新增候选点由下次启动安装。
+                persistRemote(remoteFile, content);
+                if (content.equals(lastContent) && lastError == null) {
+                    return;
+                }
+            }
+            if (RuntimeLineWatch.available()) {
+                RuntimeLineWatch.apply(rule.active());
+                active = rule.active();
+                lastContent = content;
+                lastError = null;
+                logActive();
+                return;
+            }
             var changed = new TreeSet<>(startup.keySet());
             changed.addAll(rule.candidates().keySet());
             changed.removeIf(id -> Objects.equals(startup.get(id), rule.candidates().get(id)));
@@ -134,6 +161,37 @@ final class WatchRules {
             logActive();
         } catch (RuntimeException ex) {
             logRejected(ex);
+        }
+    }
+
+    private static void persistRemote(Path file, String content) {
+        Path temporary = null;
+        try {
+            if (Files.exists(file) && Files.size(file) <= 256 * 1024
+                    && content.equals(Files.readString(file))) {
+                return;
+            }
+            Path directory = file.getParent();
+            Files.createDirectories(directory);
+            temporary = Files.createTempFile(directory, ".watch-rules-", ".tmp");
+            Files.writeString(temporary, content);
+            try {
+                Files.move(temporary, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException ex) {
+                Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING);
+            }
+            LOG.info("Saved OAP watch rules to " + file);
+        } catch (IOException | RuntimeException ex) {
+            // 写盘失败不影响当前已插桩候选点切换。
+            LOG.warn("Could not save OAP watch rules to " + file + ": " + ex.getMessage());
+        } finally {
+            if (temporary != null) {
+                try {
+                    Files.deleteIfExists(temporary);
+                } catch (IOException ex) {
+                    LOG.warn("Could not clean up temporary watch rules file: " + ex.getMessage());
+                }
+            }
         }
     }
 

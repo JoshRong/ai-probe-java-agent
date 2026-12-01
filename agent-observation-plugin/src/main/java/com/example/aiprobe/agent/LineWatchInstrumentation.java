@@ -52,6 +52,10 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
 
     @Override
     protected ClassMatch enhanceClass() {
+        if (RuntimeLineWatch.available()) {
+            RuntimeLineWatch.apply(RULES.activeSnapshot());
+            return NameMatch.byName("<disabled>");
+        }
         String[] classes = RULES.startup.values().stream().map(Candidate::className)
                 .distinct().toArray(String[]::new);
         return switch (classes.length) {
@@ -84,7 +88,7 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
                 continue;
             }
             String[] path = candidate.expression().isEmpty() ? new String[0] : candidate.expression().split("\\.");
-            Map<String, Local> matches = findLocals(loader, type.getInternalName(), candidate, path);
+            Map<String, Local> matches = findLocals(loader, type.getInternalName(), candidate, path, null);
             if (matches.isEmpty()) {
                 continue;
             }
@@ -101,27 +105,32 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
                     .initializer(new LoadedTypeInitializer.ForStaticField(bridge, observer));
             visitors = visitors.method(named(candidate.method()),
                     (owner, method, visitor, implementation, pool, writer, reader) -> {
-                        Local local = matches.get(method.getDescriptor());
+                        Local local = matches.get(method.getInternalName() + method.getDescriptor());
                         return local == null ? visitor
-                                : inject(owner.getInternalName(), visitor, local, candidate, bridge);
+                                : inject(owner.getInternalName(), visitor, local, candidate, bridge, null);
                     });
         }
         return index == 0 ? builder : builder.visit(visitors);
     }
 
-    private static Map<String, Local> findLocals(ClassLoader loader, String owner, Candidate candidate, String[] path) {
+    private static Map<String, Local> findLocals(ClassLoader loader, String owner, Candidate candidate, String[] path, ClassReader incoming) {
         var executableLine = new AtomicBoolean();
         var matches = new java.util.HashMap<String, Local>();
-        try (var input = loader.getResourceAsStream(owner + ".class")) {
-            if (input == null) {
+        try (var input = incoming == null ? loader.getResourceAsStream(owner + ".class") : null) {
+            if (incoming == null && input == null) {
                 LOG.warn("Line watch candidate " + candidate.id() + ": class bytes unavailable");
                 return matches;
             }
-            new ClassReader(input).accept(new ClassVisitor(Opcodes.ASM9) {
+            ClassReader reader = incoming == null ? new ClassReader(input) : incoming;
+            reader.accept(new ClassVisitor(Opcodes.ASM9) {
                 @Override
                 public MethodVisitor visitMethod(int access, String method, String descriptor,
                                                  String signature, String[] exceptions) {
-                    if (!candidate.method().equals(method)
+                    // 行号通常保留在其他 Agent 重定基后的原始方法上，入口探针则留在被调用的方法上。
+                    boolean sameMethod = candidate.method().equals(method)
+                            || incoming != null && !candidate.atEntry()
+                            && method.startsWith(candidate.method() + "$original$");
+                    if (!sameMethod
                             || (access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE)) != 0) {
                         return null;
                     }
@@ -134,7 +143,7 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
                             for (int parameter = 0; parameter < index; parameter++) {
                                 slot += parameters[parameter].getSize();
                             }
-                            matches.put(descriptor, new Local(slot, parameters[index]));
+                            matches.put(method + descriptor, new Local(slot, parameters[index]));
                         }
                         return null;
                     }
@@ -170,7 +179,7 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
                         @Override
                         public void visitEnd() {
                             if (match != null) {
-                                matches.put(descriptor, match);
+                                matches.put(method + descriptor, match);
                             }
                         }
                     };
@@ -192,8 +201,45 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
         return matches;
     }
 
+    static byte[] rewriteForRuntime(ClassLoader loader, byte[] bytes, java.util.List<RuntimeLineWatch.Probe> probes) {
+        var reader = new ClassReader(bytes);
+        var matches = new java.util.LinkedHashMap<RuntimeLineWatch.Probe, Map<String, Local>>();
+        for (RuntimeLineWatch.Probe probe : probes) {
+            var locations = findLocals(loader, reader.getClassName(), probe.candidate(), probe.path(), reader);
+            if (!locations.isEmpty()) {
+                matches.put(probe, locations);
+            }
+        }
+        if (matches.isEmpty()) {
+            return null;
+        }
+        var writer = new ClassWriter(reader, ClassWriter.COMPUTE_FRAMES) {
+            @Override
+            protected ClassLoader getClassLoader() {
+                return loader;
+            }
+        };
+        // 重转换只改方法体，业务类的字段和方法签名保持原样。
+        reader.accept(new ClassVisitor(Opcodes.ASM9, writer) {
+            @Override
+            public MethodVisitor visitMethod(int access, String method, String descriptor,
+                                             String signature, String[] exceptions) {
+                MethodVisitor visitor = super.visitMethod(access, method, descriptor, signature, exceptions);
+                for (var entry : matches.entrySet()) {
+                    Local local = entry.getValue().get(method + descriptor);
+                    if (local != null) {
+                        var probe = entry.getKey();
+                        visitor = inject(reader.getClassName(), visitor, local, probe.candidate(), null, probe.key());
+                    }
+                }
+                return visitor;
+            }
+        }, ClassReader.SKIP_FRAMES);
+        return writer.toByteArray();
+    }
+
     private static MethodVisitor inject(String owner, MethodVisitor visitor, Local local, Candidate candidate,
-                                        String bridge) {
+                                        String bridge, String runtimeKey) {
         return new MethodVisitor(Opcodes.ASM9, visitor) {
             @Override
             public void visitCode() {
@@ -212,7 +258,11 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
             }
 
             private void emitObservation() {
-                super.visitFieldInsn(Opcodes.GETSTATIC, owner, bridge, CALLBACK);
+                if (runtimeKey == null) {
+                    super.visitFieldInsn(Opcodes.GETSTATIC, owner, bridge, CALLBACK);
+                } else {
+                    super.visitLdcInsn(runtimeKey);
+                }
                 super.visitVarInsn(local.type.getOpcode(Opcodes.ILOAD), local.index);
                 String wrapper = switch (local.type.getSort()) {
                     case Type.BOOLEAN -> "Boolean";
@@ -230,12 +280,17 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, boxed, "valueOf",
                             "(" + local.type.getDescriptor() + ")L" + boxed + ";", false);
                 }
-                super.visitMethodInsn(Opcodes.INVOKEINTERFACE, CONSUMER, "accept", "(Ljava/lang/Object;)V", true);
+                if (runtimeKey == null) {
+                    super.visitMethodInsn(Opcodes.INVOKEINTERFACE, CONSUMER, "accept", "(Ljava/lang/Object;)V", true);
+                } else {
+                    super.visitMethodInsn(Opcodes.INVOKESTATIC, RuntimeLineWatch.BRIDGE, "emit",
+                            "(Ljava/lang/String;Ljava/lang/Object;)V", false);
+                }
             }
         };
     }
 
-    private static void record(Candidate candidate, String[] path, Object value,
+    static void record(Candidate candidate, String[] path, Object value,
                                AtomicBoolean fieldWarning) {
         try {
             if (!ContextManager.isActive()) {
@@ -257,7 +312,8 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
             boolean scalar = value == null || value instanceof String || value instanceof Boolean
                     || value instanceof Character || value instanceof Byte || value instanceof Short
                     || value instanceof Integer || value instanceof Long || value instanceof Float || value instanceof Double;
-            boolean expandObject = candidate.atEntry() && path.length == 0 && !scalar;
+            // 行间观察和完整入参共用对象快照格式，指定入参字段时沿用原来的值格式。
+            boolean expandObject = !scalar && (!candidate.atEntry() || path.length == 0);
             String text = expandObject ? snapshot(value, 3, new int[]{64}).toString()
                     : scalar ? String.valueOf(value) : "<" + value.getClass().getName() + ">";
             int limit = expandObject ? 4096 : 256;

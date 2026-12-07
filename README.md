@@ -8,7 +8,7 @@
 mvn -f agent-observation-plugin/pom.xml '-Dskywalking.agent.jar=I:/skywalking-agent/skywalking-agent.jar' clean package
 ```
 
-将 `agent-observation-plugin/target/ai-probe-agent-observation-0.0.1-SNAPSHOT.jar` 安装到实际运行的 Agent 的 `plugins/` 目录，再启动业务 JVM。业务应用需保留行号和局部变量表（例如使用 `javac -g`）。
+将 `agent-observation-plugin/target/ai-probe-agent-observation-0.0.1.jar` 安装到实际运行的 Agent 的 `plugins/` 目录，再启动业务 JVM。业务应用需保留行号和局部变量表（例如使用 `javac -g`）。
 
 将 `examples/watch-rules.json` 复制到实际运行的 SkyWalking Agent 的 `config/` 目录，与 `agent.config` 放在一起。例如 `I:/skywalking-agent/config/watch-rules.json`。插件启动时默认读取这个 UTF-8 JSON 文件，可以用 JVM 参数 `-Dai.probe.watch.file=<绝对路径>` 覆盖路径。日志中的 `Line watch rules loaded from` 会显示实际读取的文件。
 
@@ -54,7 +54,7 @@ Agent 默认开启远端订阅。候选探针由本地 `watch-rules.json` 安装
 安装新版插件后，在业务 JVM 的 VM options 中增加第一条参数，使插件 JAR 的 `premain` 能获取 JVM 重转换句柄。两处使用同一份插件 JAR。
 
 ```text
--javaagent:I:/skywalking-agent/plugins/ai-probe-agent-observation-0.0.1-SNAPSHOT.jar
+-javaagent:I:/skywalking-agent/plugins/ai-probe-agent-observation-0.0.1.jar
 -javaagent:I:/skywalking-agent/skywalking-agent.jar
 -Dskywalking.agent.service_name=demo-app
 -Dskywalking.collector.backend_service=127.0.0.1:11800

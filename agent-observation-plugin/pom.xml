@@ -9,7 +9,7 @@
     </parent>
     <groupId>com.example</groupId>
     <artifactId>ai-probe-agent-observation</artifactId>
-    <version>0.0.1-SNAPSHOT</version>
+    <version>0.0.1</version>
     <properties>
         <java.version>17</java.version>
         <!-- 默认使用本机 Agent 安装目录，其他环境可通过 Maven 属性覆盖。 -->

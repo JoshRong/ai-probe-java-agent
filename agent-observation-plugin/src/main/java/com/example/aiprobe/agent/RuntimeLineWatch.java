@@ -15,6 +15,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
+import java.util.function.Supplier;
 import org.apache.skywalking.apm.agent.core.logging.api.ILog;
 import org.apache.skywalking.apm.agent.core.logging.api.LogManager;
 import org.apache.skywalking.apm.dependencies.net.bytebuddy.utility.JavaModule;
@@ -56,6 +58,8 @@ final class RuntimeLineWatch {
             RuntimeLineWatch runtime = new RuntimeLineWatch(instrumentation, bridge);
             BiConsumer<String, Object> callback = runtime::observe;
             bridge.getMethod("installObserver", BiConsumer.class).invoke(null, callback);
+            BiFunction<String[], Object[], Supplier<Runnable>> logCallback = runtime::openLogs;
+            bridge.getMethod("installLogObserver", BiFunction.class).invoke(null, logCallback);
             instrumentation.addTransformer(runtime.createTransformer(), true);
             LOG.info("Runtime line watch retransformation enabled");
             return runtime;
@@ -80,7 +84,10 @@ final class RuntimeLineWatch {
             byKey.put(probe.key(), probe);
             byClass.computeIfAbsent(candidate.className(), ignored -> new ArrayList<>()).add(probe);
         }
-        byClass.replaceAll((name, probes) -> Collections.unmodifiableList(probes));
+        byClass.replaceAll((name, probes) -> {
+            probes.sort(java.util.Comparator.comparing(probe -> probe.candidate().id()));
+            return Collections.unmodifiableList(probes);
+        });
         Plan next = new Plan(Collections.unmodifiableMap(byClass), Collections.unmodifiableMap(byKey), Collections.unmodifiableMap(byId));
         if (next.byId().equals(previous.byId())) {
             return;
@@ -178,6 +185,23 @@ final class RuntimeLineWatch {
         } catch (ClassNotFoundException | LinkageError ex) {
             return false;
         }
+    }
+
+    private Supplier<Runnable> openLogs(String[] keys, Object[] input) {
+        Plan current = applied;
+        Class<?> owner = (Class<?>) input[0];
+        Object[] args = java.util.Arrays.copyOfRange(input, 1, input.length);
+        for (String key : keys) {
+            Probe probe = current.byKey().get(key);
+            if (probe != null) {
+                Candidate candidate = probe.candidate();
+                Supplier<Runnable> scope = candidate.logWatch().scope(candidate.id(), owner, args);
+                if (scope != null) {
+                    return scope;
+                }
+            }
+        }
+        return null;
     }
 
     private void observe(String key, Object value) {

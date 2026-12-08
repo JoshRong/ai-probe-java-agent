@@ -13,6 +13,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Map;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.apache.skywalking.apm.agent.core.context.ContextManager;
@@ -57,10 +58,14 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
     @Override
     protected ClassMatch enhanceClass() {
         if (RuntimeLineWatch.available()) {
-            RuntimeLineWatch.apply(RULES.activeSnapshot());
+            RULES.installRuntime();
             return NameMatch.byName("<disabled>");
         }
-        String[] classes = RULES.startup.values().stream().map(Candidate::className)
+        if (RULES.activeSnapshot().values().stream().anyMatch(candidate -> candidate.logWatch() != null)) {
+            LOG.warn("Method log watch requires runtime retransformation");
+        }
+        String[] classes = RULES.startup.values().stream().filter(candidate -> candidate.logWatch() == null)
+                .map(Candidate::className)
                 .distinct().toArray(String[]::new);
         if (classes.length == 0) {
             return NameMatch.byName("<disabled>");
@@ -90,7 +95,7 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
         AsmVisitorWrapper.ForDeclaredMethods visitors = new AsmVisitorWrapper.ForDeclaredMethods().writerFlags(ClassWriter.COMPUTE_FRAMES);
         int index = 0;
         for (Candidate candidate : RULES.startup.values()) {
-            if (!candidate.className().equals(type.getName())) {
+            if (candidate.logWatch() != null || !candidate.className().equals(type.getName())) {
                 continue;
             }
             String[] path = candidate.expression().isEmpty() ? new String[0] : candidate.expression().split("\\.");
@@ -210,13 +215,18 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
     static byte[] rewriteForRuntime(ClassLoader loader, byte[] bytes, java.util.List<RuntimeLineWatch.Probe> probes) {
         ClassReader reader = new ClassReader(bytes);
         Map<RuntimeLineWatch.Probe, Map<String, Local>> matches = new java.util.LinkedHashMap<RuntimeLineWatch.Probe, Map<String, Local>>();
+        List<RuntimeLineWatch.Probe> logProbes = new ArrayList<>();
         for (RuntimeLineWatch.Probe probe : probes) {
+            if (probe.candidate().logWatch() != null) {
+                logProbes.add(probe);
+                continue;
+            }
             Map<String, Local> locations = findLocals(loader, reader.getClassName(), probe.candidate(), probe.path(), reader);
             if (!locations.isEmpty()) {
                 matches.put(probe, locations);
             }
         }
-        if (matches.isEmpty()) {
+        if (matches.isEmpty() && logProbes.isEmpty()) {
             return null;
         }
         ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_FRAMES) {
@@ -225,6 +235,7 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
                 return loader;
             }
         };
+        List<RuntimeLineWatch.Probe> unmatched = new ArrayList<>(logProbes);
         // 重转换只改方法体，业务类的字段和方法签名保持原样。
         reader.accept(new ClassVisitor(Opcodes.ASM9, writer) {
             @Override
@@ -238,10 +249,27 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
                         visitor = inject(reader.getClassName(), visitor, local, probe.candidate(), null, probe.key());
                     }
                 }
+                if (!logProbes.isEmpty() && (access & (Opcodes.ACC_ABSTRACT | Opcodes.ACC_NATIVE
+                        | Opcodes.ACC_BRIDGE | Opcodes.ACC_SYNTHETIC)) == 0) {
+                    List<RuntimeLineWatch.Probe> selected = new ArrayList<>();
+                    for (RuntimeLineWatch.Probe probe : logProbes) {
+                        Candidate candidate = probe.candidate();
+                        if (method.equals(candidate.method()) && candidate.logWatch().matches(descriptor)) {
+                            selected.add(probe);
+                            unmatched.remove(probe);
+                        }
+                    }
+                    if (!selected.isEmpty()) {
+                        visitor = new MethodLogVisitor(visitor, reader.getClassName(), descriptor, access, selected);
+                    }
+                }
                 return visitor;
             }
         }, ClassReader.SKIP_FRAMES);
-        return writer.toByteArray();
+        for (RuntimeLineWatch.Probe probe : unmatched) {
+            LOG.warn("Method log watch " + probe.candidate().id() + ": target method has no matching body");
+        }
+        return matches.isEmpty() && unmatched.size() == logProbes.size() ? null : writer.toByteArray();
     }
 
     private static MethodVisitor inject(String owner, MethodVisitor visitor, Local local, Candidate candidate,
@@ -270,41 +298,7 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
                     super.visitLdcInsn(runtimeKey);
                 }
                 super.visitVarInsn(local.type.getOpcode(Opcodes.ILOAD), local.index);
-                String wrapper;
-                switch (local.type.getSort()) {
-                    case Type.BOOLEAN:
-                        wrapper = "Boolean";
-                        break;
-                    case Type.BYTE:
-                        wrapper = "Byte";
-                        break;
-                    case Type.CHAR:
-                        wrapper = "Character";
-                        break;
-                    case Type.SHORT:
-                        wrapper = "Short";
-                        break;
-                    case Type.INT:
-                        wrapper = "Integer";
-                        break;
-                    case Type.FLOAT:
-                        wrapper = "Float";
-                        break;
-                    case Type.LONG:
-                        wrapper = "Long";
-                        break;
-                    case Type.DOUBLE:
-                        wrapper = "Double";
-                        break;
-                    default:
-                        wrapper = null;
-                        break;
-                }
-                if (wrapper != null) {
-                    String boxed = "java/lang/" + wrapper;
-                    super.visitMethodInsn(Opcodes.INVOKESTATIC, boxed, "valueOf",
-                            "(" + local.type.getDescriptor() + ")L" + boxed + ";", false);
-                }
+                box(mv, local.type);
                 if (runtimeKey == null) {
                     super.visitMethodInsn(Opcodes.INVOKEINTERFACE, CONSUMER, "accept", "(Ljava/lang/Object;)V", true);
                 } else {
@@ -313,6 +307,44 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
                 }
             }
         };
+    }
+
+    static void box(MethodVisitor visitor, Type type) {
+        String wrapper;
+        switch (type.getSort()) {
+            case Type.BOOLEAN:
+                wrapper = "Boolean";
+                break;
+            case Type.BYTE:
+                wrapper = "Byte";
+                break;
+            case Type.CHAR:
+                wrapper = "Character";
+                break;
+            case Type.SHORT:
+                wrapper = "Short";
+                break;
+            case Type.INT:
+                wrapper = "Integer";
+                break;
+            case Type.FLOAT:
+                wrapper = "Float";
+                break;
+            case Type.LONG:
+                wrapper = "Long";
+                break;
+            case Type.DOUBLE:
+                wrapper = "Double";
+                break;
+            default:
+                wrapper = null;
+                break;
+        }
+        if (wrapper != null) {
+            String boxed = "java/lang/" + wrapper;
+            visitor.visitMethodInsn(Opcodes.INVOKESTATIC, boxed, "valueOf",
+                    "(" + type.getDescriptor() + ")L" + boxed + ";", false);
+        }
     }
 
     static void record(Candidate candidate, String[] path, Object value,

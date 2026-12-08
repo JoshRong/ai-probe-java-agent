@@ -63,3 +63,54 @@ Agent 默认开启远端订阅。候选探针由本地 `watch-rules.json` 安装
 首次增加启动参数时重启业务应用一次。Agent 日志出现 `Runtime line watch retransformation enabled` 后，可在 OAP 文件中新增候选点并放入 `active`。规则到达时，插件重转换已经加载的匹配类。尚未加载的类会在首次加载时插桩。修改位置或关闭规则时，相应方法体重新转换。业务源码无需改动。
 
 运行时模式只修改方法体。指定行需要保留调试信息，目标类须允许重转换，且其类加载器须能访问系统加载器中的探针入口。类无法转换或目标位置无法定位时查看 Agent 日志。省略第一条参数时仍使用原来的启动插桩方式。
+
+## 按方法调用关联业务日志
+
+使用上文的两个 `-javaagent` 参数启用运行时重转换。以下示例注册两个函数并同时启用两条规则。将规则写入 OAP 对应服务的规则文件，由现有 gRPC 订阅下发。使用本地文件轮询时，可将相同 JSON 写到本地 `watch-rules.json`。旧的行间和入参候选点可继续放在同一个 `candidates` 数组中。
+
+```json
+{
+  "functions": {
+    "security:tenantId": {
+      "class": "com.example.security.SecurityUtils",
+      "method": "getTenantId"
+    },
+    "security:userId": {
+      "class": "com.example.security.SecurityUtils",
+      "method": "getUserId"
+    }
+  },
+  "candidates": [
+    {
+      "id": "watch-create-order",
+      "kind": "methodLogs",
+      "class": "com.example.order.OrderService",
+      "method": "createOrder",
+      "descriptor": "(Lcom/example/order/CreateOrderRequest;)V",
+      "condition": "args[0] != null && security:tenantId() == args[0].tenantId"
+    },
+    {
+      "id": "watch-cancel-order",
+      "kind": "methodLogs",
+      "class": "com.example.order.OrderService",
+      "method": "cancelOrder",
+      "condition": "security:tenantId() == 'tenant-42' && security:userId() == 'user-1001'"
+    }
+  ],
+  "active": [
+    "watch-create-order",
+    "watch-cancel-order"
+  ]
+}
+```
+
+- `descriptor` 可选，使用 JVM 方法描述符精确选择重载。省略后匹配同名方法的可插桩实现。
+- `condition` 可选，省略时每次调用均命中。表达式支持从 0 开始的 `args[n]`、实例字段、单引号字符串、数字、布尔值、`null`、比较符、`!`、`&&`、`||` 和括号。条件在业务线程进入方法时求值。布尔运算支持短路，字段读取直接访问实例字段。
+- `functions` 可选。GUI/OAP 注册别名和目标方法，Agent 仅接受 JVM 启动参数已授权的方法。例如加上 `-Dai.probe.watch.allowedFunctions=com.example.security.SecurityUtils#getTenantId,com.example.security.SecurityUtils#getUserId`，多个方法用逗号分隔。函数目前支持公开业务类上的公开无参静态方法，返回字符串、布尔值或整数。Agent 从目标方法的类加载器解析函数，可读取该业务线程上的登录上下文。
+- 无效的表达式或未授权的函数映射会拒绝整次更新。运行时求值失败会跳过该规则，并在 Agent 日志中记录一次诊断。如果同一个方法有多条有效规则，按候选 ID 排序，使用第一条命中的规则。
+
+Agent 默认捕获命中调用期间的 Logback 和 JDK JUL 日志，通过 SkyWalking 自带的异步日志队列转发给引擎。应用沿用原有日志依赖和输出配置，无需添加 gRPC Appender。Logback 会捕获 root 及安装时关闭日志继承的 Logger，JUL 会捕获传到 root 的事件。应用用 SLF4J 时仍可在本地日志格式中加入 `%X{watchId}` 和 `%X{watchRuleId}`。如果已经配置了独立的日志上报，可以用 `-Dai.probe.watch.forwardLogs=false` 关闭 Agent 转发。命中时，每次调用获得独立的 `watchId`，同步下游日志共享该 ID。正常返回和抛异常都会恢复进入前的 MDC。条件为假时本次调用不会创建观测 ID，业务日志继续按原配置输出。嵌套调用退出后会恢复外层调用的 ID。
+
+目标方法内直接调用 JDK `Executor.execute(Runnable)`、`ExecutorService.submit(Runnable/Callable)`、`CompletableFuture.runAsync` 和 `supplyAsync` 时，插桩会在提交处捕获观测上下文。任务启动时恢复 MDC，结束时恢复执行线程的原值。通过下游方法提交的任务、自定义执行器和其他回调入口，可在实际提交处显式使用 `ProbeRuntime.wrapRunnable`、`wrapCallable` 或 `wrapSupplier`。Agent 在业务线程捕获日志；应用自己使用异步 Appender 时仍按原有方式输出。
+
+在引擎首页打开「方法调用日志」，可用两次并发命中调用和一次条件不命中调用验证。测试方法或其下游需要实际产生日志。让命中调用分别提交异步任务并在入口返回后执行，确认每个异步任务沿用各自的 `watchId`。再让一次命中调用抛异常，确认线程上的后续日志没有残留该次调用的 ID。

@@ -41,6 +41,7 @@ final class WatchRules {
     private volatile Map<String, Candidate> active = Collections.emptyMap();
     private String lastError;
     private String lastContent;
+    private boolean runtimeInstalled;
 
     WatchRules() {
         String file = System.getProperty("ai.probe.watch.file");
@@ -100,6 +101,11 @@ final class WatchRules {
         reload.start();
     }
 
+    synchronized void installRuntime() {
+        RuntimeLineWatch.apply(active);
+        runtimeInstalled = true;
+    }
+
     Map<String, Candidate> activeSnapshot() {
         return active;
     }
@@ -127,26 +133,33 @@ final class WatchRules {
         }
     }
 
-    private void applySafely(String content, Path remoteFile) {
+    private synchronized void applySafely(String content, Path remoteFile) {
         try {
             if (content.equals(lastContent) && lastError == null && remoteFile == null) {
                 return;
             }
-            Rule rule = parse(content);
-            if (remoteFile != null) {
-                // 必须先校验 JSON，再保存完整配置。新增候选点由下次启动安装。
-                persistRemote(remoteFile, content);
-                if (content.equals(lastContent) && lastError == null) {
-                    return;
-                }
+            if (remoteFile != null && runtimeInstalled && content.equals(lastContent) && lastError == null) {
+                return;
             }
+            Rule rule = parse(content);
             if (RuntimeLineWatch.available()) {
                 RuntimeLineWatch.apply(rule.active());
+                runtimeInstalled = true;
+                if (remoteFile != null) {
+                    persistRemote(remoteFile, content);
+                }
                 active = rule.active();
                 lastContent = content;
                 lastError = null;
                 logActive();
                 return;
+            }
+            if (remoteFile != null) {
+                // 普通模式保存定义，供下一次启动安装新测点。
+                persistRemote(remoteFile, content);
+                if (content.equals(lastContent) && lastError == null) {
+                    return;
+                }
             }
             Set<String> changed = new TreeSet<>(startup.keySet());
             changed.addAll(rule.candidates().keySet());
@@ -156,6 +169,7 @@ final class WatchRules {
             }
             Map<String, Candidate> next = rule.active();
             for (Candidate candidate : next.values()) {
+                require(candidate.logWatch() == null, "method log watch requires runtime retransformation");
                 require(candidate.equals(startup.get(candidate.id())),
                         "candidate is not installed; restart required: " + candidate.id());
             }
@@ -216,11 +230,28 @@ final class WatchRules {
 
     private static Rule parse(String content) {
         JsonObject root = JSON.fromJson(content, JsonObject.class);
-        require(root != null && root.keySet().equals(new HashSet<>(Arrays.asList("candidates", "active"))),
+        require(root != null && (root.keySet().equals(new HashSet<>(Arrays.asList("candidates", "active")))
+                || root.keySet().equals(new HashSet<>(Arrays.asList("candidates", "active", "functions")))),
                 "expected candidates and active");
-        Map<String, Candidate> points = new HashMap<>();
+        Map<String, LogFunction> functions = parseFunctions(root);
+        Map<String, Candidate> points = new LinkedHashMap<>();
         for (JsonElement element : root.getAsJsonArray("candidates")) {
             JsonObject item = element.getAsJsonObject();
+            if (item.has("kind")) {
+                Set<String> keys = new HashSet<>(item.keySet());
+                keys.remove("condition");
+                keys.remove("descriptor");
+                require(keys.equals(new HashSet<>(Arrays.asList("id", "class", "method", "kind")))
+                        && "methodLogs".equals(string(item.get("kind"))), "invalid method log candidate");
+                MethodLogWatch watch = new MethodLogWatch(
+                        item.has("condition") ? string(item.get("condition")) : null,
+                        item.has("descriptor") ? string(item.get("descriptor")) : null, functions);
+                Candidate candidate = new Candidate(string(item.get("id")), string(item.get("class")),
+                        string(item.get("method")), -1, "", -1, watch);
+                require(candidate.valid(), "invalid candidate: " + candidate.id());
+                require(points.putIfAbsent(candidate.id(), candidate) == null, "duplicate candidate: " + candidate.id());
+                continue;
+            }
             boolean argument = item.has("argument");
             require(argument
                             ? item.keySet().equals(new HashSet<>(Arrays.asList("id", "class", "method", "argument")))
@@ -248,6 +279,20 @@ final class WatchRules {
         return new Rule(Collections.unmodifiableMap(points), Collections.unmodifiableMap(selected));
     }
 
+    private static Map<String, LogFunction> parseFunctions(JsonObject root) {
+        Map<String, LogFunction> functions = new HashMap<>();
+        if (root.has("functions")) {
+            for (Map.Entry<String, JsonElement> entry : root.getAsJsonObject("functions").entrySet()) {
+                JsonObject function = entry.getValue().getAsJsonObject();
+                require(LogFunction.ALIAS.matcher(entry.getKey()).matches()
+                        && function.keySet().equals(new HashSet<>(Arrays.asList("class", "method"))),
+                        "invalid condition function: " + entry.getKey());
+                functions.put(entry.getKey(), new LogFunction(string(function.get("class")), string(function.get("method"))));
+            }
+        }
+        return Collections.unmodifiableMap(functions);
+    }
+
     private static void select(JsonElement entry, Map<String, Candidate> points, Map<String, Candidate> selected) {
         String id = string(entry);
         Candidate candidate = points.get(id);
@@ -256,12 +301,12 @@ final class WatchRules {
     }
 
     private static String string(JsonElement element) {
-        require(element.isJsonPrimitive() && element.getAsJsonPrimitive().isString(), "expected a JSON string");
+        require(element != null && element.isJsonPrimitive() && element.getAsJsonPrimitive().isString(), "expected a JSON string");
         return element.getAsString();
     }
 
     private static int integer(JsonElement element, String key) {
-        require(element.isJsonPrimitive() && element.getAsJsonPrimitive().isNumber(), key + " must be an integer");
+        require(element != null && element.isJsonPrimitive() && element.getAsJsonPrimitive().isNumber(), key + " must be an integer");
         return Integer.parseInt(element.getAsString());
     }
 
@@ -287,9 +332,16 @@ final class WatchRules {
         private final int line;
         private final String expression;
         private final int argumentIndex;
+        private final MethodLogWatch logWatch;
 
         Candidate(String id, String className, String method, int line, String expression, int argumentIndex) {
+            this(id, className, method, line, expression, argumentIndex, null);
+        }
+
+        Candidate(String id, String className, String method, int line, String expression,
+                  int argumentIndex, MethodLogWatch logWatch) {
             this.id = id;
+            this.logWatch = logWatch;
             this.className = className;
             this.method = method;
             this.line = line;
@@ -321,6 +373,10 @@ final class WatchRules {
             return argumentIndex;
         }
 
+        MethodLogWatch logWatch() {
+            return logWatch;
+        }
+
         // 热更新会重新解析候选点，按配置内容判断候选点是否变化。
         @Override
         public boolean equals(Object other) {
@@ -333,12 +389,13 @@ final class WatchRules {
             Candidate candidate = (Candidate) other;
             return line == candidate.line && argumentIndex == candidate.argumentIndex
                     && id.equals(candidate.id) && className.equals(candidate.className)
-                    && method.equals(candidate.method) && expression.equals(candidate.expression);
+                    && method.equals(candidate.method) && expression.equals(candidate.expression)
+                    && Objects.equals(logWatch, candidate.logWatch);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(id, className, method, line, expression, argumentIndex);
+            return Objects.hash(id, className, method, line, expression, argumentIndex, logWatch);
         }
         boolean atEntry() {
             return argumentIndex >= 0;
@@ -346,8 +403,8 @@ final class WatchRules {
 
         boolean valid() {
             return hasText(id) && hasText(className) && hasText(method) && !method.startsWith("<")
-                    && (atEntry() ? expression.isEmpty() || EXPRESSION.matcher(expression).matches()
-                                  : line > 0 && EXPRESSION.matcher(expression).matches());
+                    && (logWatch != null || (atEntry() ? expression.isEmpty() || EXPRESSION.matcher(expression).matches()
+                                  : line > 0 && EXPRESSION.matcher(expression).matches()));
         }
 
         String valueLabel() {

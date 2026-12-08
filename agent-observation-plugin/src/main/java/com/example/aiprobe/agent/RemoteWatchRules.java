@@ -10,6 +10,8 @@ import org.apache.skywalking.apm.dependencies.com.google.protobuf.StringValue;
 import org.apache.skywalking.apm.dependencies.com.google.protobuf.Struct;
 import org.apache.skywalking.apm.dependencies.com.google.protobuf.Value;
 import org.apache.skywalking.apm.dependencies.io.grpc.CallOptions;
+import org.apache.skywalking.apm.dependencies.io.grpc.Channel;
+import org.apache.skywalking.apm.dependencies.io.grpc.ClientCall;
 import org.apache.skywalking.apm.dependencies.io.grpc.MethodDescriptor;
 import org.apache.skywalking.apm.dependencies.io.grpc.Status;
 import org.apache.skywalking.apm.dependencies.io.grpc.protobuf.ProtoUtils;
@@ -30,20 +32,20 @@ final class RemoteWatchRules {
 
     static void subscribe(Consumer<String> apply) throws InterruptedException {
         // 长连接复用 SkyWalking 已建立的 OAP 通道。重连时重新取当前通道。
-        var manager = ServiceManager.INSTANCE.findService(GRPCChannelManager.class);
-        var channel = manager == null ? null : manager.getChannel();
+        GRPCChannelManager manager = ServiceManager.INSTANCE.findService(GRPCChannelManager.class);
+        Channel channel = manager == null ? null : manager.getChannel();
         if (channel == null) {
             throw Status.UNAVAILABLE.withDescription("SkyWalking gRPC channel is not ready").asRuntimeException();
         }
-        var request = Struct.newBuilder()
+        Struct request = Struct.newBuilder()
                 .putFields("service_name", Value.newBuilder().setStringValue(Config.Agent.SERVICE_NAME).build())
 
                 .build();
-        var ended = new CountDownLatch(1);
-        var error = new AtomicReference<Throwable>();
-        var call = channel.newCall(SUBSCRIBE, CallOptions.DEFAULT);
+        CountDownLatch ended = new CountDownLatch(1);
+        AtomicReference<Throwable> error = new AtomicReference<Throwable>();
+        ClientCall<Struct, StringValue> call = channel.newCall(SUBSCRIBE, CallOptions.DEFAULT);
         try {
-            var outbound = ClientCalls.asyncBidiStreamingCall(call, new StreamObserver<>() {
+            StreamObserver<Struct> outbound = ClientCalls.asyncBidiStreamingCall(call, new StreamObserver<StringValue>() {
                 @Override
                 public void onNext(StringValue content) {
                     apply.accept(content.getValue());

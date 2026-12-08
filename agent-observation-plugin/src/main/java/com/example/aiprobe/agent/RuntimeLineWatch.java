@@ -4,18 +4,22 @@ import com.example.aiprobe.agent.WatchRules.Candidate;
 import java.lang.instrument.ClassFileTransformer;
 import java.lang.instrument.Instrumentation;
 import java.lang.instrument.UnmodifiableClassException;
-import java.security.ProtectionDomain;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import org.apache.skywalking.apm.agent.core.logging.api.ILog;
 import org.apache.skywalking.apm.agent.core.logging.api.LogManager;
+import org.apache.skywalking.apm.dependencies.net.bytebuddy.utility.JavaModule;
 
-final class RuntimeLineWatch implements ClassFileTransformer {
+final class RuntimeLineWatch {
     static final String BRIDGE = "com/example/aiprobe/runtime/ProbeRuntime";
     private static final ILog LOG = LogManager.getLogger(RuntimeLineWatch.class);
     private static final RuntimeLineWatch INSTANCE = connect();
@@ -45,14 +49,14 @@ final class RuntimeLineWatch implements ClassFileTransformer {
         try {
             // 通过系统类加载器获取 premain 保存的句柄，避免 SkyWalking 插件加载器创建第二份状态。
             Class<?> bridge = Class.forName(BRIDGE.replace('/', '.'), false, ClassLoader.getSystemClassLoader());
-            var instrumentation = (Instrumentation) bridge.getMethod("instrumentation").invoke(null);
+            Instrumentation instrumentation = (Instrumentation) bridge.getMethod("instrumentation").invoke(null);
             if (instrumentation == null || !instrumentation.isRetransformClassesSupported()) {
                 return null;
             }
-            var runtime = new RuntimeLineWatch(instrumentation, bridge);
+            RuntimeLineWatch runtime = new RuntimeLineWatch(instrumentation, bridge);
             BiConsumer<String, Object> callback = runtime::observe;
             bridge.getMethod("installObserver", BiConsumer.class).invoke(null, callback);
-            instrumentation.addTransformer(runtime, true);
+            instrumentation.addTransformer(runtime.createTransformer(), true);
             LOG.info("Runtime line watch retransformation enabled");
             return runtime;
         } catch (ClassNotFoundException ex) {
@@ -65,9 +69,9 @@ final class RuntimeLineWatch implements ClassFileTransformer {
 
     private synchronized void update(Map<String, Candidate> candidates) {
         Plan previous = applied;
-        var byClass = new HashMap<String, List<Probe>>();
-        var byKey = new HashMap<String, Probe>();
-        var byId = new HashMap<String, Probe>();
+        Map<String, List<Probe>> byClass = new HashMap<String, List<Probe>>();
+        Map<String, Probe> byKey = new HashMap<String, Probe>();
+        Map<String, Probe> byId = new HashMap<String, Probe>();
         for (Candidate candidate : candidates.values()) {
             Probe installed = previous.byId().get(candidate.id());
             Probe probe = installed != null && candidate.equals(installed.candidate())
@@ -76,19 +80,19 @@ final class RuntimeLineWatch implements ClassFileTransformer {
             byKey.put(probe.key(), probe);
             byClass.computeIfAbsent(candidate.className(), ignored -> new ArrayList<>()).add(probe);
         }
-        byClass.replaceAll((name, probes) -> List.copyOf(probes));
-        Plan next = new Plan(Map.copyOf(byClass), Map.copyOf(byKey), Map.copyOf(byId));
+        byClass.replaceAll((name, probes) -> Collections.unmodifiableList(probes));
+        Plan next = new Plan(Collections.unmodifiableMap(byClass), Collections.unmodifiableMap(byKey), Collections.unmodifiableMap(byId));
         if (next.byId().equals(previous.byId())) {
             return;
         }
 
-        var changed = new java.util.HashSet<>(previous.byClass().keySet());
+        Set<String> changed = new HashSet<>(previous.byClass().keySet());
         changed.addAll(next.byClass().keySet());
         changed.removeIf(name -> java.util.Objects.equals(previous.byClass().get(name), next.byClass().get(name)));
-        var loaded = new ArrayList<Class<?>>();
+        List<Class<?>> loaded = new ArrayList<Class<?>>();
         for (Class<?> type : instrumentation.getAllLoadedClasses()) {
             if (type.getClassLoader() != null && changed.contains(type.getName())) {
-                if (canAccessBridge(type.getModule(), type.getClassLoader()) && instrumentation.isModifiableClass(type)) {
+                if (canAccessBridge(JavaModule.ofType(type), type.getClassLoader()) && instrumentation.isModifiableClass(type)) {
                     loaded.add(type);
                 } else {
                     LOG.warn("Runtime line watch cannot instrument class " + type.getName());
@@ -100,7 +104,7 @@ final class RuntimeLineWatch implements ClassFileTransformer {
         try {
             // 一次重转换全部受影响的已加载类。未加载的类会在首次加载时使用新计划。
             if (!loaded.isEmpty()) {
-                instrumentation.retransformClasses(loaded.toArray(Class<?>[]::new));
+                instrumentation.retransformClasses(loaded.toArray(new Class<?>[0]));
                 retransformed = true;
                 RuntimeException failure = transformationError.get();
                 if (failure != null) {
@@ -113,7 +117,7 @@ final class RuntimeLineWatch implements ClassFileTransformer {
             if (retransformed) {
                 // Transformer 异常不会让 JVM 自动撤销，需恢复之前已经生效的字节码。
                 try {
-                    instrumentation.retransformClasses(loaded.toArray(Class<?>[]::new));
+                    instrumentation.retransformClasses(loaded.toArray(new Class<?>[0]));
                 } catch (UnmodifiableClassException | RuntimeException | LinkageError rollbackError) {
                     ex.addSuppressed(rollbackError);
                 }
@@ -124,9 +128,29 @@ final class RuntimeLineWatch implements ClassFileTransformer {
         }
     }
 
-    @Override
-    public byte[] transform(Module module, ClassLoader loader, String internalName, Class<?> loaded,
-                            ProtectionDomain domain, byte[] bytes) {
+    private ClassFileTransformer createTransformer() {
+        // 兼容两个回调签名，同时保留 Java 9 及以上 JVM 的模块检查。
+        return (ClassFileTransformer) Proxy.newProxyInstance(ClassFileTransformer.class.getClassLoader(),
+                new Class<?>[]{ClassFileTransformer.class}, (proxy, method, args) -> {
+                    if (method.getDeclaringClass() == Object.class) {
+                        switch (method.getName()) {
+                            case "equals":
+                                return proxy == args[0];
+                            case "hashCode":
+                                return System.identityHashCode(proxy);
+                            default:
+                                return RuntimeLineWatch.class.getName();
+                        }
+                    }
+                    int offset = args.length - 5;
+                    JavaModule module = offset == 0 || args[0] == null ? null : JavaModule.of(args[0]);
+                    return transform(module, (ClassLoader) args[offset], (String) args[offset + 1],
+                            (Class<?>) args[offset + 2], (byte[]) args[offset + 4]);
+                });
+    }
+
+    private byte[] transform(JavaModule module, ClassLoader loader, String internalName, Class<?> loaded,
+                             byte[] bytes) {
         if (loader == null || internalName == null) {
             return null;
         }
@@ -145,8 +169,8 @@ final class RuntimeLineWatch implements ClassFileTransformer {
         }
     }
 
-    private boolean canAccessBridge(Module module, ClassLoader loader) {
-        if (module != null && !module.canRead(bridge.getModule())) {
+    private boolean canAccessBridge(JavaModule module, ClassLoader loader) {
+        if (JavaModule.isSupported() && module != null && !module.canRead(JavaModule.ofType(bridge))) {
             return false;
         }
         try {
@@ -163,7 +187,34 @@ final class RuntimeLineWatch implements ClassFileTransformer {
         }
     }
 
-    record Probe(Candidate candidate, String key, String[] path, AtomicBoolean fieldWarning) {
+    static final class Probe {
+        private final Candidate candidate;
+        private final String key;
+        private final String[] path;
+        private final AtomicBoolean fieldWarning;
+
+        Probe(Candidate candidate, String key, String[] path, AtomicBoolean fieldWarning) {
+            this.candidate = candidate;
+            this.key = key;
+            this.path = path;
+            this.fieldWarning = fieldWarning;
+        }
+
+        Candidate candidate() {
+            return candidate;
+        }
+
+        String key() {
+            return key;
+        }
+
+        String[] path() {
+            return path;
+        }
+
+        AtomicBoolean fieldWarning() {
+            return fieldWarning;
+        }
         Probe(Candidate candidate) {
             this(candidate, UUID.randomUUID().toString(),
                     candidate.expression().isEmpty() ? new String[0] : candidate.expression().split("\\."),
@@ -171,7 +222,29 @@ final class RuntimeLineWatch implements ClassFileTransformer {
         }
     }
 
-    private record Plan(Map<String, List<Probe>> byClass, Map<String, Probe> byKey, Map<String, Probe> byId) {
-        private static final Plan EMPTY = new Plan(Map.of(), Map.of(), Map.of());
+    private static final class Plan {
+        private final Map<String, List<Probe>> byClass;
+        private final Map<String, Probe> byKey;
+        private final Map<String, Probe> byId;
+
+        Plan(Map<String, List<Probe>> byClass, Map<String, Probe> byKey, Map<String, Probe> byId) {
+            this.byClass = byClass;
+            this.byKey = byKey;
+            this.byId = byId;
+        }
+
+        Map<String, List<Probe>> byClass() {
+            return byClass;
+        }
+
+        Map<String, Probe> byKey() {
+            return byKey;
+        }
+
+        Map<String, Probe> byId() {
+            return byId;
+        }
+
+        private static final Plan EMPTY = new Plan(Collections.emptyMap(), Collections.emptyMap(), Collections.emptyMap());
     }
 }

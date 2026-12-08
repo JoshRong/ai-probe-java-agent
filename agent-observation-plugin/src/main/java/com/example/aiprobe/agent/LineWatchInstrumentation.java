@@ -5,14 +5,18 @@ import static org.apache.skywalking.apm.dependencies.net.bytebuddy.matcher.Eleme
 import com.example.aiprobe.agent.WatchRules.Candidate;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.Array;
+import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import org.apache.skywalking.apm.agent.core.context.ContextManager;
+import org.apache.skywalking.apm.agent.core.context.RuntimeContext;
 import org.apache.skywalking.apm.agent.core.logging.api.ILog;
 import org.apache.skywalking.apm.agent.core.logging.api.LogManager;
 import org.apache.skywalking.apm.agent.core.plugin.EnhanceContext;
@@ -58,11 +62,13 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
         }
         String[] classes = RULES.startup.values().stream().map(Candidate::className)
                 .distinct().toArray(String[]::new);
-        return switch (classes.length) {
-            case 0 -> NameMatch.byName("<disabled>");
-            case 1 -> NameMatch.byName(classes[0]);
-            default -> MultiClassNameMatch.byMultiClassMatch(classes);
-        };
+        if (classes.length == 0) {
+            return NameMatch.byName("<disabled>");
+        }
+        if (classes.length == 1) {
+            return NameMatch.byName(classes[0]);
+        }
+        return MultiClassNameMatch.byMultiClassMatch(classes);
     }
 
     @Override
@@ -81,7 +87,7 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
         if (loader == null) {
             return builder;
         }
-        var visitors = new AsmVisitorWrapper.ForDeclaredMethods().writerFlags(ClassWriter.COMPUTE_FRAMES);
+        AsmVisitorWrapper.ForDeclaredMethods visitors = new AsmVisitorWrapper.ForDeclaredMethods().writerFlags(ClassWriter.COMPUTE_FRAMES);
         int index = 0;
         for (Candidate candidate : RULES.startup.values()) {
             if (!candidate.className().equals(type.getName())) {
@@ -94,7 +100,7 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
             }
             // 注入代码通过 JDK 接口调用回调，避免业务类依赖 Agent 类加载器。
             String bridge = BRIDGE + index++;
-            var fieldWarning = new AtomicBoolean();
+            AtomicBoolean fieldWarning = new AtomicBoolean();
             Consumer<Object> observer = value -> {
                 if (RULES.isActive(candidate)) {
                     record(candidate, path, value, fieldWarning);
@@ -114,9 +120,9 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
     }
 
     private static Map<String, Local> findLocals(ClassLoader loader, String owner, Candidate candidate, String[] path, ClassReader incoming) {
-        var executableLine = new AtomicBoolean();
-        var matches = new java.util.HashMap<String, Local>();
-        try (var input = incoming == null ? loader.getResourceAsStream(owner + ".class") : null) {
+        AtomicBoolean executableLine = new AtomicBoolean();
+        Map<String, Local> matches = new java.util.HashMap<String, Local>();
+        try (InputStream input = incoming == null ? loader.getResourceAsStream(owner + ".class") : null) {
             if (incoming == null && input == null) {
                 LOG.warn("Line watch candidate " + candidate.id() + ": class bytes unavailable");
                 return matches;
@@ -202,10 +208,10 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
     }
 
     static byte[] rewriteForRuntime(ClassLoader loader, byte[] bytes, java.util.List<RuntimeLineWatch.Probe> probes) {
-        var reader = new ClassReader(bytes);
-        var matches = new java.util.LinkedHashMap<RuntimeLineWatch.Probe, Map<String, Local>>();
+        ClassReader reader = new ClassReader(bytes);
+        Map<RuntimeLineWatch.Probe, Map<String, Local>> matches = new java.util.LinkedHashMap<RuntimeLineWatch.Probe, Map<String, Local>>();
         for (RuntimeLineWatch.Probe probe : probes) {
-            var locations = findLocals(loader, reader.getClassName(), probe.candidate(), probe.path(), reader);
+            Map<String, Local> locations = findLocals(loader, reader.getClassName(), probe.candidate(), probe.path(), reader);
             if (!locations.isEmpty()) {
                 matches.put(probe, locations);
             }
@@ -213,7 +219,7 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
         if (matches.isEmpty()) {
             return null;
         }
-        var writer = new ClassWriter(reader, ClassWriter.COMPUTE_FRAMES) {
+        ClassWriter writer = new ClassWriter(reader, ClassWriter.COMPUTE_FRAMES) {
             @Override
             protected ClassLoader getClassLoader() {
                 return loader;
@@ -225,10 +231,10 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
             public MethodVisitor visitMethod(int access, String method, String descriptor,
                                              String signature, String[] exceptions) {
                 MethodVisitor visitor = super.visitMethod(access, method, descriptor, signature, exceptions);
-                for (var entry : matches.entrySet()) {
+                for (Map.Entry<RuntimeLineWatch.Probe, Map<String, Local>> entry : matches.entrySet()) {
                     Local local = entry.getValue().get(method + descriptor);
                     if (local != null) {
-                        var probe = entry.getKey();
+                        RuntimeLineWatch.Probe probe = entry.getKey();
                         visitor = inject(reader.getClassName(), visitor, local, probe.candidate(), null, probe.key());
                     }
                 }
@@ -264,17 +270,36 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
                     super.visitLdcInsn(runtimeKey);
                 }
                 super.visitVarInsn(local.type.getOpcode(Opcodes.ILOAD), local.index);
-                String wrapper = switch (local.type.getSort()) {
-                    case Type.BOOLEAN -> "Boolean";
-                    case Type.BYTE -> "Byte";
-                    case Type.CHAR -> "Character";
-                    case Type.SHORT -> "Short";
-                    case Type.INT -> "Integer";
-                    case Type.FLOAT -> "Float";
-                    case Type.LONG -> "Long";
-                    case Type.DOUBLE -> "Double";
-                    default -> null;
-                };
+                String wrapper;
+                switch (local.type.getSort()) {
+                    case Type.BOOLEAN:
+                        wrapper = "Boolean";
+                        break;
+                    case Type.BYTE:
+                        wrapper = "Byte";
+                        break;
+                    case Type.CHAR:
+                        wrapper = "Character";
+                        break;
+                    case Type.SHORT:
+                        wrapper = "Short";
+                        break;
+                    case Type.INT:
+                        wrapper = "Integer";
+                        break;
+                    case Type.FLOAT:
+                        wrapper = "Float";
+                        break;
+                    case Type.LONG:
+                        wrapper = "Long";
+                        break;
+                    case Type.DOUBLE:
+                        wrapper = "Double";
+                        break;
+                    default:
+                        wrapper = null;
+                        break;
+                }
                 if (wrapper != null) {
                     String boxed = "java/lang/" + wrapper;
                     super.visitMethodInsn(Opcodes.INVOKESTATIC, boxed, "valueOf",
@@ -297,14 +322,14 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
                 return;
             }
             // 每个候选点单独记录首次命中，同一请求可以采集多个候选点。
-            var runtime = ContextManager.getRuntimeContext();
+            RuntimeContext runtime = ContextManager.getRuntimeContext();
             if (runtime.get(candidate) != null) {
                 return;
             }
             // 行间表达式的首段是局部变量名，入参表达式则从第一个字段开始。
             for (int index = candidate.atEntry() ? 0 : 1; index < path.length && value != null; index++) {
-                var field = value.getClass().getDeclaredField(path[index]);
-                if (Modifier.isStatic(field.getModifiers()) || !field.trySetAccessible()) {
+                Field field = value.getClass().getDeclaredField(path[index]);
+                if (Modifier.isStatic(field.getModifiers()) || !makeAccessible(field)) {
                     throw new IllegalAccessException("instance field is not accessible: " + path[index]);
                 }
                 value = field.get(value);
@@ -320,7 +345,7 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
             if (text.length() > limit) {
                 text = text.substring(0, limit - 1) + "…";
             }
-            ContextManager.activeSpan().log(System.currentTimeMillis(), Map.of("probe.snapshot",
+            ContextManager.activeSpan().log(System.currentTimeMillis(), Collections.singletonMap("probe.snapshot",
                     candidate.className() + "." + candidate.method() + ":"
                             + (candidate.atEntry() ? "entry" : candidate.line())
                             + "\n" + candidate.valueLabel() + " = " + text));
@@ -334,16 +359,26 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
         }
     }
 
+    private static boolean makeAccessible(Field field) {
+        try {
+            field.setAccessible(true);
+            return true;
+        } catch (RuntimeException ex) {
+            // 安全管理器或模块限制拒绝访问时，沿用字段不可读的处理。
+            return false;
+        }
+    }
+
     private static JsonElement snapshot(Object value, int depth, int[] remaining) {
         if (value == null) {
             return JsonNull.INSTANCE;
         }
         if (value instanceof String || value instanceof Character || value instanceof Enum<?>) {
-            String text = value instanceof Enum<?> constant ? constant.name() : String.valueOf(value);
+            String text = value instanceof Enum<?> ? ((Enum<?>) value).name() : String.valueOf(value);
             return new JsonPrimitive(text.length() > 256 ? text.substring(0, 255) + "…" : text);
         }
-        if (value instanceof Boolean bool) {
-            return new JsonPrimitive(bool);
+        if (value instanceof Boolean) {
+            return new JsonPrimitive((Boolean) value);
         }
         if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) {
             return new JsonPrimitive((Number) value);
@@ -359,7 +394,7 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
             return new JsonPrimitive("<" + type.getName() + ">");
         }
         if (type.isArray()) {
-            var array = new JsonArray();
+            JsonArray array = new JsonArray();
             for (int index = 0; index < Array.getLength(value) && remaining[0] > 0; index++) {
                 remaining[0]--;
                 array.add(snapshot(Array.get(value, index), depth - 1, remaining));
@@ -369,10 +404,10 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
             }
             return array;
         }
-        var object = new JsonObject();
+        JsonObject object = new JsonObject();
         // 只读实例字段，不调用 getter 或对象的 toString()。
         for (Class<?> owner = type; owner != null && owner.getClassLoader() != null; owner = owner.getSuperclass()) {
-            for (var field : owner.getDeclaredFields()) {
+            for (Field field : owner.getDeclaredFields()) {
                 if (Modifier.isStatic(field.getModifiers()) || field.isSynthetic() || object.has(field.getName())) {
                     continue;
                 }
@@ -382,7 +417,7 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
                 }
                 remaining[0]--;
                 try {
-                    if (field.trySetAccessible()) {
+                    if (makeAccessible(field)) {
                         object.add(field.getName(), snapshot(field.get(value), depth - 1, remaining));
                     }
                 } catch (IllegalAccessException | RuntimeException ignored) {
@@ -393,6 +428,13 @@ public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginD
         return object;
     }
 
-    private record Local(int index, Type type) {
+    private static final class Local {
+        private final int index;
+        private final Type type;
+
+        Local(int index, Type type) {
+            this.index = index;
+            this.type = type;
+        }
     }
 }

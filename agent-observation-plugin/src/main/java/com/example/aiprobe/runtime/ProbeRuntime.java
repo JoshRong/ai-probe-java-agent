@@ -24,7 +24,7 @@ public final class ProbeRuntime {
     }
 
     public static void emit(String key, Object value) {
-        var callback = observer;
+        BiConsumer<String, Object> callback = observer;
         if (callback != null) {
             try {
                 callback.accept(key, value);

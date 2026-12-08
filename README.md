@@ -1,6 +1,6 @@
 # Java 探针
 
-本项目提供 SkyWalking Java Agent 的行间变量采集插件。使用 JDK 17 构建。
+本项目提供 SkyWalking Java Agent 的行间变量采集插件。使用 JDK 17 构建，探针 JAR 的字节码目标为 Java 8，业务 JVM 最低要求为 Java 8。
 
 在 IntelliJ IDEA 中以 Maven 项目导入 `agent-observation-plugin/pom.xml`，并选择 JDK 17。POM 默认读取 `I:/skywalking-agent/skywalking-agent.jar`，可按本机安装位置调整 Maven 属性 `skywalking.agent.jar`。
 

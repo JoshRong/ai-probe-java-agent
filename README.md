@@ -1,5 +1,7 @@
 # Java 探针
 
+- [ ] TODO：将规则同步迁移到独立的 WebSocket，业务 Trace 继续通过 SkyWalking gRPC 上报。连接建立和重连时下发带版本号的完整规则，支持心跳和自动重连。Agent 完成解析与插桩后回传实例 ID、规则版本和应用结果，供工作台区分规则已保存、已应用和应用失败。迁移期间保留 `GetRules` 校准，验证 WebSocket 同步稳定后再移除。
+
 本项目提供 SkyWalking Java Agent 的行间变量采集插件。使用 JDK 17 构建，探针 JAR 的字节码目标为 Java 8，业务 JVM 最低要求为 Java 8。
 
 在 IntelliJ IDEA 中以 Maven 项目导入 `agent-observation-plugin/pom.xml`，并选择 JDK 17。POM 默认读取 `I:/skywalking-agent/skywalking-agent.jar`，可按本机安装位置调整 Maven 属性 `skywalking.agent.jar`。
@@ -48,6 +50,8 @@ Agent 启动时读取 `candidates`，在匹配的类加载时为候选点插桩�
 Agent 默认开启远端订阅。候选探针由本地 `watch-rules.json` 安装，缺少默认文件时也支持旧的四个 JVM 观察点参数。支持 `aiprobe.v1.WatchRulesService/Subscribe` 的接收端会按 Agent 的有效服务名生成规则文件，例如 `config/demo-app.json`。首次订阅会创建空规则 `{"candidates":[],"active":null}`。远端模式下由接收端决定启用项，Agent 会把收到的有效 JSON 自动保存到本地启动配置。普通模式在下次启动时安装新点，运行时重转换模式可以在线安装。
 
 插件复用 SkyWalking Agent 的 gRPC 通道建立双向流。接收端推送当前文件，之后只推送有效的内容变更。断线后插件自动重连，重新接收接收端当前规则。只需编辑接收端的 JSON。已安装的候选点可以热切换；候选点的类名、方法和行号取自对应服务配置。空规则会保存到本地并关闭快照。断线、RPC 不可用、无效 JSON 或启用尚未安装的候选点时，插件保留上一次有效规则。设置 `-Dai.probe.watch.remote=false` 可改用本地文件轮询。独立的官方 OAP 需实现相同 RPC 才能使用远端模式。
+
+远端模式也通过 `GetRules` 定期校准。每轮结束后等待 2 秒再拉取当前完整规则，单次请求的超时为 3 秒。长连接漏掉新增、删除或清空等变更时，校准会补上当前版本。拉取失败时保留上一次有效规则。
 
 ## 空配置启动后在线新增测点
 

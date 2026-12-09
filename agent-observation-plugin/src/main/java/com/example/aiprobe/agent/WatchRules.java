@@ -30,6 +30,7 @@ import org.apache.skywalking.apm.dependencies.com.google.gson.JsonObject;
 import org.apache.skywalking.apm.dependencies.com.google.gson.Strictness;
 
 final class WatchRules {
+    private static final long REMOTE_RECONCILE_INTERVAL_MS = 2000;
     private static final Pattern EXPRESSION = Pattern.compile(
             "[\\p{javaJavaIdentifierStart}][\\p{javaJavaIdentifierPart}]*"
                     + "(\\.[\\p{javaJavaIdentifierStart}][\\p{javaJavaIdentifierPart}]*){0,2}");
@@ -42,6 +43,7 @@ final class WatchRules {
     private String lastError;
     private String lastContent;
     private boolean runtimeInstalled;
+    private long pushSequence;
 
     WatchRules() {
         String file = System.getProperty("ai.probe.watch.file");
@@ -94,11 +96,16 @@ final class WatchRules {
 
     private void startReload(Path path, boolean remote) {
         if (remote) {
-            LOG.info("Line watch updates will be pushed by the SkyWalking gRPC backend");
+            LOG.info("Line watch updates will be pushed by the SkyWalking gRPC backend and reconciled with GetRules");
         }
         Thread reload = new Thread(() -> poll(path, remote), "ai-probe-watch-reload");
         reload.setDaemon(true);
         reload.start();
+        if (remote) {
+            Thread reconcile = new Thread(() -> reconcileRemote(path), "ai-probe-watch-reconcile");
+            reconcile.setDaemon(true);
+            reconcile.start();
+        }
     }
 
     synchronized void installRuntime() {
@@ -120,7 +127,7 @@ final class WatchRules {
                 // 远端模式平时等待推送，只有断线后才重新连接。
                 Thread.sleep(1000);
                 if (remote) {
-                    RemoteWatchRules.subscribe(content -> applySafely(content, path));
+                    RemoteWatchRules.subscribe(content -> applyPush(content, path));
                 } else {
                     applySafely(readUtf8(path), null);
                 }
@@ -129,6 +136,44 @@ final class WatchRules {
                 return;
             } catch (IOException | RuntimeException ex) {
                 logRejected(ex);
+            }
+        }
+    }
+
+    private synchronized void applyPush(String content, Path path) {
+        pushSequence++;
+        applySafely(content, path);
+    }
+
+    private void reconcileRemote(Path path) {
+        String lastFetchError = null;
+        while (!Thread.currentThread().isInterrupted()) {
+            try {
+                Thread.sleep(REMOTE_RECONCILE_INTERVAL_MS);
+                long sequence;
+                synchronized (this) {
+                    sequence = pushSequence;
+                }
+                // 一元调用独立于长连接，等待网络响应时不阻塞推送或插桩。
+                String content = RemoteWatchRules.fetch();
+                lastFetchError = null;
+                synchronized (this) {
+                    // 拉取期间若有推送到达，丢弃这一轮结果，由下一轮重新校准。
+                    if (sequence == pushSequence && (!content.equals(lastContent) || lastError != null)) {
+                        LOG.info("Line watch rules reconciled via GetRules, revision="
+                                + Integer.toHexString(content.hashCode()));
+                        applySafely(content, path);
+                    }
+                }
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                return;
+            } catch (RuntimeException ex) {
+                String reason = ex.toString();
+                if (!reason.equals(lastFetchError)) {
+                    LOG.warn("Line watch GetRules reconciliation failed; keeping previous rule: " + reason);
+                    lastFetchError = reason;
+                }
             }
         }
     }
@@ -217,7 +262,7 @@ final class WatchRules {
         }
     }
 
-    private void logRejected(Exception ex) {
+    private synchronized void logRejected(Exception ex) {
         String reason = ex.toString();
         if (!reason.equals(lastError)) {
             LOG.warn("Line watch reload rejected; keeping previous rule: " + reason);

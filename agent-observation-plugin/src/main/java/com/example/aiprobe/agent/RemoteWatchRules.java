@@ -6,6 +6,8 @@ import java.util.function.Consumer;
 import org.apache.skywalking.apm.agent.core.boot.ServiceManager;
 import org.apache.skywalking.apm.agent.core.conf.Config;
 import org.apache.skywalking.apm.agent.core.remote.GRPCChannelManager;
+import org.apache.skywalking.apm.agent.core.logging.api.ILog;
+import org.apache.skywalking.apm.agent.core.logging.api.LogManager;
 import org.apache.skywalking.apm.dependencies.com.google.protobuf.StringValue;
 import org.apache.skywalking.apm.dependencies.com.google.protobuf.Struct;
 import org.apache.skywalking.apm.dependencies.com.google.protobuf.Value;
@@ -19,6 +21,7 @@ import org.apache.skywalking.apm.dependencies.io.grpc.stub.ClientCalls;
 import org.apache.skywalking.apm.dependencies.io.grpc.stub.StreamObserver;
 
 final class RemoteWatchRules {
+    private static final ILog LOG = LogManager.getLogger(RemoteWatchRules.class);
     private static final MethodDescriptor<Struct, StringValue> SUBSCRIBE =
             MethodDescriptor.<Struct, StringValue>newBuilder()
                     .setType(MethodDescriptor.MethodType.BIDI_STREAMING)
@@ -48,6 +51,8 @@ final class RemoteWatchRules {
             StreamObserver<Struct> outbound = ClientCalls.asyncBidiStreamingCall(call, new StreamObserver<StringValue>() {
                 @Override
                 public void onNext(StringValue content) {
+                    // 在解析和去重之前记录收到推送，避免把接收与规则生效混在一起。
+                    LOG.info("Line watch rules push received from OAP for service " + Config.Agent.SERVICE_NAME);
                     apply.accept(content.getValue());
                 }
 

@@ -138,10 +138,13 @@ final class WatchRules {
             if (content.equals(lastContent) && lastError == null && remoteFile == null) {
                 return;
             }
-            if (remoteFile != null && runtimeInstalled && content.equals(lastContent) && lastError == null) {
-                return;
-            }
             Rule rule = parse(content);
+            if (remoteFile != null) {
+                logReceivedRules(rule);
+                if (runtimeInstalled && content.equals(lastContent) && lastError == null) {
+                    return;
+                }
+            }
             if (RuntimeLineWatch.available()) {
                 RuntimeLineWatch.apply(rule.active());
                 runtimeInstalled = true;
@@ -221,6 +224,25 @@ final class WatchRules {
             lastError = reason;
         }
     }
+
+    private void logReceivedRules(Rule rule) {
+        // 记录收到的规则定义和下发状态，便于和后续生效日志对照。
+        LOG.info("Line watch rules received: candidates=" + rule.candidates().size()
+                + ", requestedActive=" + rule.active().size());
+        for (Candidate candidate : rule.candidates().values()) {
+            String location = candidate.className() + "." + candidate.method();
+            String capture;
+            if (candidate.logWatch() != null) {
+                capture = "methodLogs";
+            } else {
+                location += candidate.atEntry() ? ":entry" : ":" + candidate.line();
+                capture = candidate.valueLabel();
+            }
+            LOG.info("Line watch rule received: id=" + candidate.id() + ", location=" + location
+                    + ", capture=" + capture + ", requestedActive=" + rule.active().containsKey(candidate.id()));
+        }
+    }
+
 
     private void logActive() {
         Map<String, Candidate> current = active;

@@ -122,15 +122,14 @@ final class WatchRules {
     }
 
     private void poll(Path path, boolean remote) {
+        if (remote) {
+            subscribeRemote(path);
+            return;
+        }
         while (!Thread.currentThread().isInterrupted()) {
             try {
-                // 远端模式平时等待推送，只有断线后才重新连接。
                 Thread.sleep(1000);
-                if (remote) {
-                    RemoteWatchRules.subscribe(content -> applyPush(content, path));
-                } else {
-                    applySafely(readUtf8(path), null);
-                }
+                applySafely(readUtf8(path), null);
             } catch (InterruptedException ex) {
                 Thread.currentThread().interrupt();
                 return;
@@ -140,6 +139,46 @@ final class WatchRules {
         }
     }
 
+    private void subscribeRemote(Path path) {
+        long delay = 1000;
+        String previousFailure = null;
+        while (!Thread.currentThread().isInterrupted()) {
+            long before = currentPushSequence();
+            String failure;
+            try {
+                Thread.sleep(delay);
+                RemoteWatchRules.subscribe(content -> applyPush(content, path));
+                failure = "stream completed";
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+                return;
+            } catch (RuntimeException ex) {
+                failure = transportFailure(ex);
+            }
+            // 收到过推送说明订阅已经恢复。仅连续未收到首包时延长重试间隔。
+            boolean received = currentPushSequence() != before;
+            delay = received || previousFailure == null ? 1000 : Math.min(delay * 2, 30000);
+            // 传输错误不能写入 lastError，否则同一版规则会触发重复插桩。
+            if (received || !failure.equals(previousFailure)) {
+                LOG.warn("Line watch subscription ended; keeping previous rule and retrying: " + failure);
+            }
+            previousFailure = failure;
+        }
+    }
+
+    private synchronized long currentPushSequence() {
+        return pushSequence;
+    }
+
+    private static String transportFailure(RuntimeException error) {
+        // 保留底层 HTTP/2 解码异常，避免日志只剩 INTERNAL 状态码。
+        Throwable cause = error;
+        for (int i = 0; i < 12 && cause.getCause() != null; i++) {
+            cause = cause.getCause();
+        }
+        return cause == error ? error.toString() : error + " (cause: " + cause + ")";
+    }
+
     private synchronized void applyPush(String content, Path path) {
         pushSequence++;
         applySafely(content, path);
@@ -147,9 +186,10 @@ final class WatchRules {
 
     private void reconcileRemote(Path path) {
         String lastFetchError = null;
+        long delay = REMOTE_RECONCILE_INTERVAL_MS;
         while (!Thread.currentThread().isInterrupted()) {
             try {
-                Thread.sleep(REMOTE_RECONCILE_INTERVAL_MS);
+                Thread.sleep(delay);
                 long sequence;
                 synchronized (this) {
                     sequence = pushSequence;
@@ -157,6 +197,7 @@ final class WatchRules {
                 // 一元调用独立于长连接，等待网络响应时不阻塞推送或插桩。
                 String content = RemoteWatchRules.fetch();
                 lastFetchError = null;
+                delay = REMOTE_RECONCILE_INTERVAL_MS;
                 synchronized (this) {
                     // 拉取期间若有推送到达，丢弃这一轮结果，由下一轮重新校准。
                     if (sequence == pushSequence && (!content.equals(lastContent) || lastError != null)) {
@@ -169,7 +210,8 @@ final class WatchRules {
                 Thread.currentThread().interrupt();
                 return;
             } catch (RuntimeException ex) {
-                String reason = ex.toString();
+                delay = Math.min(delay * 2, 30000);
+                String reason = transportFailure(ex);
                 if (!reason.equals(lastFetchError)) {
                     LOG.warn("Line watch GetRules reconciliation failed; keeping previous rule: " + reason);
                     lastFetchError = reason;

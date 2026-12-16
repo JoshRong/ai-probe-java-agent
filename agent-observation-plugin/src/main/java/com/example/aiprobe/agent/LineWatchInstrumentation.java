@@ -50,6 +50,11 @@ import org.apache.skywalking.apm.dependencies.com.google.gson.JsonPrimitive;
 
 public class LineWatchInstrumentation extends ClassInstanceMethodsEnhancePluginDefine {
     private static final ILog LOG = LogManager.getLogger(LineWatchInstrumentation.class);
+    // 插件加载早于 ServiceManager.boot，必须在规则订阅和原生上报创建通道前完成。
+    static {
+        AgentNettyCompatibility.initialize();
+    }
+
     private static final WatchRules RULES = new WatchRules();
     private static final String BRIDGE = "_$aiProbeLineWatch";
     private static final String CONSUMER = "java/util/function/Consumer";

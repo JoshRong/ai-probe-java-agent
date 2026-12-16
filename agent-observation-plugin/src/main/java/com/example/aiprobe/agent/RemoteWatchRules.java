@@ -1,9 +1,12 @@
 package com.example.aiprobe.agent;
 
+import java.io.File;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import org.apache.skywalking.apm.agent.core.boot.AgentPackageNotFoundException;
+import org.apache.skywalking.apm.agent.core.boot.AgentPackagePath;
 import org.apache.skywalking.apm.agent.core.boot.ServiceManager;
 import org.apache.skywalking.apm.agent.core.conf.Config;
 import org.apache.skywalking.apm.agent.core.remote.GRPCChannelManager;
@@ -15,7 +18,9 @@ import org.apache.skywalking.apm.dependencies.com.google.protobuf.Value;
 import org.apache.skywalking.apm.dependencies.io.grpc.CallOptions;
 import org.apache.skywalking.apm.dependencies.io.grpc.Channel;
 import org.apache.skywalking.apm.dependencies.io.grpc.ClientCall;
+import org.apache.skywalking.apm.dependencies.io.grpc.ManagedChannel;
 import org.apache.skywalking.apm.dependencies.io.grpc.MethodDescriptor;
+import org.apache.skywalking.apm.dependencies.io.grpc.netty.NettyChannelBuilder;
 import org.apache.skywalking.apm.dependencies.io.grpc.Status;
 import org.apache.skywalking.apm.dependencies.io.grpc.protobuf.ProtoUtils;
 import org.apache.skywalking.apm.dependencies.io.grpc.stub.ClientCallStreamObserver;
@@ -42,8 +47,60 @@ final class RemoteWatchRules {
                 .build();
     }
 
+    // SkyWalking 在插件启动前已完成配置解析，直接使用合并后的后端地址。
+    private static final int LOCAL_PORT = localPort();
+    private static ManagedChannel localRulesChannel;
+
+    private static int localPort() {
+        String backend = Config.Collector.BACKEND_SERVICE;
+        // 只接受单一本机地址，集群、域名及其他连接格式交给原生通道处理。
+        if (backend == null || !backend.trim().matches("(?i)(127[.]0[.]0[.]1|localhost):[0-9]{1,5}")
+                || Config.Agent.FORCE_TLS || configured(Config.Agent.AUTHENTICATION)
+                || configured(Config.Agent.SSL_CERT_CHAIN_PATH) || configured(Config.Agent.SSL_KEY_PATH)) {
+            return -1;
+        }
+        try {
+            // 与 SkyWalking TLSChannelBuilder 一致，默认 CA 路径只有实际存在文件时才启用 TLS。
+            String ca = Config.Agent.SSL_TRUSTED_CA_PATH;
+            if (ca != null && new File(AgentPackagePath.getPath(), ca).isFile()) {
+                return -1;
+            }
+        } catch (AgentPackageNotFoundException | SecurityException ex) {
+            // 无法确认安全配置时，不创建明文连接。
+            return -1;
+        }
+        int port = Integer.parseInt(backend.substring(backend.lastIndexOf(':') + 1).trim());
+        return port > 0 && port <= 65535 ? port : -1;
+    }
+
+    private static boolean configured(String value) {
+        return value != null && !value.isEmpty();
+    }
+
+    private static synchronized Channel localChannel() {
+        if (localRulesChannel == null) {
+            int port = LOCAL_PORT;
+            // 订阅和校准共用一条专属连接，断线交给 gRPC 重连，不在轮询时重复创建线程池。
+            ManagedChannel channel = NettyChannelBuilder.forAddress("127.0.0.1", port)
+                    .usePlaintext().disableRetry().build();
+            try {
+                Runtime.getRuntime().addShutdownHook(new Thread(() -> channel.shutdownNow(),
+                        "ai-probe-watch-channel-shutdown"));
+            } catch (RuntimeException ex) {
+                channel.shutdownNow();
+                throw ex;
+            }
+            localRulesChannel = channel;
+            LOG.info("Line watch using dedicated local gRPC channel on 127.0.0.1:" + port);
+        }
+        return localRulesChannel;
+    }
+
     private static Channel currentChannel() {
-        // 每次重连或拉取都使用 SkyWalking 当前的 OAP 通道。
+        if (LOCAL_PORT > 0) {
+            return localChannel();
+        }
+        // 默认继续使用 SkyWalking 当前通道及其认证和 TLS 配置。
         GRPCChannelManager manager = ServiceManager.INSTANCE.findService(GRPCChannelManager.class);
         Channel channel = manager == null ? null : manager.getChannel();
         if (channel == null) {
@@ -110,7 +167,7 @@ final class RemoteWatchRules {
             call.cancel("Watch rules subscription ended", null);
         }
         if (error.get() != null) {
-            throw Status.fromThrowable(error.get()).asRuntimeException();
+            throw Status.fromThrowable(error.get()).withCause(error.get()).asRuntimeException();
         }
     }
 }
